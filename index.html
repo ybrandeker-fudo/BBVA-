@@ -2,6 +2,7 @@
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{margin:0}[hidden]{display:none!important}</style>
 <title>Identificador BBVA</title>
+<meta name="claude:search" content="Herramienta para identificar los movimientos de un extracto bancario y armar el Excel para importarlo en el sistema contable. Se suben el extracto y los pagos registrados, y la tabla marca cada línea como OK o Revisar con su descripción y contacto. Funciona como un conciliador o clasificador de movimientos bancarios.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -251,7 +252,7 @@ const Engine = (() => {
       const p = pattern(h.ref);
       if (!byPat.has(p)) byPat.set(p, []); byPat.get(p).push(h);
       const ak = acctKey(h.ref); if (ak) { if (!byAcct.has(ak)) byAcct.set(ak, []); byAcct.get(ak).push(h); }
-      if (h.contacto) { if (!byContact.has(h.contacto)) byContact.set(h.contacto, []); byContact.get(h.contacto).push(h); }
+      if (h.contacto) { const kc = keyC(h.contacto); if (!byContact.has(kc)) byContact.set(kc, []); byContact.get(kc).push(h); }
     }
     // Prototipos AFIP
     const afipTypes = [
@@ -334,7 +335,7 @@ const Engine = (() => {
         const ra = CFG.cuentas.find(r => acctKey(C) === r.cuenta);
         if (ra) { res(b, { desc: b.importe > 0 ? ra.credito : ra.debito, contacto: ra.contacto || '', control: 'OK', motivo: `Regla fija (cuenta ${ra.cuenta})` }); continue; } }
       if (/SUELDOS|HABERES/.test(C) && b.importe <= -50000000) { const d = b.fecha.getDate() >= 20 ? b.fecha : new Date(b.fecha.getFullYear(), b.fecha.getMonth() - 1, 1); res(b, { desc: `sueldo${d.getFullYear()}${pad(d.getMonth() + 1)} HABERES`, control: 'VER', motivo: 'Confirmar con la liquidación de sueldos' }); continue; }
-      if (/^CUENTA VISA NRO/.test(C) && b.importe < 0) { res(b, { desc: 'Pago TC', contacto: 'COMANDARINA S. R. L.', control: 'OK', motivo: 'Regla fija (pago de la tarjeta)' }); continue; }
+      if (/^CUENTA VISA NRO/.test(C) && b.importe < 0) { res(b, { desc: 'Pago TC', control: 'OK', motivo: 'Regla fija (pago de la tarjeta)' }); continue; }
       if (PRESTAMO_REF.test(C)) {
         const prev = (K.byRef.get(C) || []).filter(h => /cuota\s*\d+\s*\/\s*\d+/i.test(h.etiqueta)).pop();
         if (prev) {
@@ -412,7 +413,7 @@ const Engine = (() => {
     const nameByCuit = cuit => { const f = inv.find(x => x.cuit === cuit); if (f) return f.nombre; const h = K.byRef.get('TRANSFERENCIA ' + cuit) || K.byRef.get('TRANSFERENCIA INMEDIATA COE ' + cuit); const c = h && h.filter(x => x.contacto).pop(); return c ? c.contacto : null; };
     const inWin = (b, f, plus = 0) => f.fecha <= new Date(b.fecha.getTime() + plus * DAY) && f.fecha >= new Date(b.fecha.getTime() - 200 * DAY) && !usedInv.has(f.id);
     const owed = f => f.adeudado != null && f.adeudado > 0 && f.adeudado < f.total ? f.adeudado : f.total;
-    const labelOf = fs => [...fs].sort((x, y) => x.fecha - y.fecha).map(f => f.ref || ((K.byContact.get(f.nombre) || []).filter(x => x.etiqueta).slice(-1)[0] || {}).etiqueta || f.numero).join(' - ');
+    const labelOf = fs => [...fs].sort((x, y) => x.fecha - y.fecha).map(f => f.ref || ((K.byContact.get(keyC(f.nombre)) || []).filter(x => x.etiqueta).slice(-1)[0] || {}).etiqueta || f.numero).join(' - ');
     const facts = fs => fs.map(f => f.numero).join(', ');
     const rank = f => (UNPAID.includes(f.estadoPago) ? 0 : 1);
     function combos(list, target, test, maxK = 3) {
@@ -441,11 +442,12 @@ const Engine = (() => {
       const p = pk.x;
       const fs = inv.filter(f => f.nombre === p.contacto && inWin(b, f, 7) && !usedInv.has(f.id) && ((!f.usd && eq(owed(f), a)) || (p.bruto && (eq(f.total, p.bruto) || eq(owed(f), p.bruto))))).sort((x, y) => rank(x) - rank(y) || y.fecha - x.fecha);
       if (fs[0]) usedInv.add(fs[0].id);
-      const lastH = (K.byContact.get(p.contacto) || []).filter(x => x.etiqueta && Math.sign(x.importe) === Math.sign(b.importe)).slice(-1)[0];
-      const last3 = (K.byContact.get(p.contacto) || []).filter(x => x.etiqueta && Math.sign(x.importe) === Math.sign(b.importe)).slice(-3);
+      const lastH = (K.byContact.get(keyC(p.contacto)) || []).filter(x => x.etiqueta && Math.sign(x.importe) === Math.sign(b.importe)).slice(-1)[0];
+      const last3 = (K.byContact.get(keyC(p.contacto)) || []).filter(x => x.etiqueta && Math.sign(x.importe) === Math.sign(b.importe)).slice(-3);
       const fijo = !fs[0] && last3.length >= 2 && last3.every(x => low(x.etiqueta) === low(last3[0].etiqueta));
       const fx = fija(p.contacto, b.fecha);
-      const hw = !fx && !fs[0] && (b.importe > 0 || esHW(p.contacto));
+      const hw = !fx && !fs[0] && (esHW(p.contacto) || (b.importe > 0 && !lastH));
+      if (!fx && !fs[0] && !fijo && !hw && unico && b.importe > 0 && lastH) { res(b, { desc: lastH.etiqueta, contacto: p.contacto, control: 'VER', factura: '', motivo: `Cobro Odoo ${p.numero} (${fmtD(p.fecha)}) · descripción de la última vez para este cliente (${fmtD(lastH.fecha)}): confirmar` }); continue; }
       if (hw && unico && b.importe < 0) {
         // facturas de hardware del proveedor: las que suman el total del pago, o las que están "En proceso de pago"
         const cand = inv.filter(f => keyC(f.nombre) === keyC(p.contacto) && !usedInv.has(f.id) && f.fecha <= new Date(b.fecha.getTime() + 7 * DAY) && f.estadoPago !== 'Pagado').sort((x, y) => x.numero < y.numero ? -1 : 1);
@@ -498,7 +500,7 @@ const Engine = (() => {
         if (sumEx.length === 1) { const fs = sumEx[0]; fs.forEach(f => usedInv.add(f.id)); res(b, { desc: labelOf(fs), contacto, control: 'OK', factura: facts(fs), motivo: `Suma exacta de ${fs.length} facturas` }); continue; }
         if (contacto && fija(contacto, b.fecha)) { res(b, { desc: fija(contacto, b.fecha), contacto, control: 'OK', motivo: 'Contacto por CUIT · descripción fija del proveedor' }); continue; }
         if (contacto) {
-          const l3 = (K.byContact.get(contacto) || []).filter(x => x.etiqueta && x.importe < 0).slice(-3);
+          const l3 = (K.byContact.get(keyC(contacto)) || []).filter(x => x.etiqueta && x.importe < 0).slice(-3);
           const est = l3.length >= 2 && l3.every(x => low(x.etiqueta) === low(l3[0].etiqueta));
           res(b, { desc: est ? l3[0].etiqueta : '', contacto, control: 'VER', motivo: 'Contacto por CUIT. Sin pago ni factura que coincida: completar descripción' + (est ? ' (precargada la descripción de siempre)' : '') });
           continue;
@@ -661,14 +663,14 @@ const Engine = (() => {
     XLSX.utils.book_append_sheet(wb, ws, 'BBVA');
     const det = XLSX.utils.aoa_to_sheet([[...head, 'CONCEPTO BANCO', 'FACTURA', 'MOTIVO'], ...S.rows.map(r => [r.fecha, r.desc || '', r.contacto || '', r.ref || '', r.importe, r.control, r.concepto, r.factura || '', r.motivo || ''])], { cellDates: true, dateNF: 'dd/mm/yyyy' });
     XLSX.utils.book_append_sheet(wb, det, 'Detalle');
-    return XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+    return wb;
   }
   const fname = () => { const d = S.rows.reduce((m, r) => r.fecha > m ? r.fecha : m, S.rows[0].fecha); return `BBVA AL ${String(d.getDate()).padStart(2, '0')}.xlsx`; };
   let dl = null; (async () => { try { dl = window.claude && window.claude.use ? await window.claude.use('downloads') : null; } catch (e) { dl = null; } })();
   $('dl').addEventListener('click', async () => {
-    const data = build(), name = fname();
+    const wbk = build(), data = XLSX.write(wbk, { type: 'array', bookType: 'xlsx', cellDates: true }), name = fname();
     if (dl) { try { await dl.save({ filename: name, data: new Blob([data]) }); toast('Excel guardado'); } catch (e) { if (!e || e.code !== 'declined') toast('No se pudo guardar. Usá Copiar y pegalo en Excel.'); } }
-    else { try { XLSX.writeFile(XLSX.read(data, { type: 'array' }), name); } catch (e) { toast('La descarga no está disponible acá. Usá Copiar.'); } }
+    else { try { XLSX.writeFile(wbk, name, { cellDates: true }); } catch (e) { toast('La descarga no está disponible acá. Usá Copiar.'); } }
   });
   $('copy').addEventListener('click', async () => {
     const tsv = [head, ...out().map(r => [Engine.fmtD(r[0]), r[1], r[2], r[3], String(r[4]).replace('.', ','), r[5]])].map(r => r.join('\t')).join('\n');
