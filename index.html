@@ -2,7 +2,6 @@
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{margin:0}[hidden]{display:none!important}</style>
 <title>Identificador BBVA</title>
-<meta name="claude:search" content="Herramienta para identificar los movimientos de un extracto bancario y armar el Excel para importarlo en el sistema contable. Se suben el extracto y los pagos registrados, y la tabla marca cada línea como OK o Revisar con su descripción y contacto. Funciona como un conciliador o clasificador de movimientos bancarios.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -90,6 +89,8 @@ td input.ed::placeholder{color:var(--ver)}
     <div class="load">
       <div class="slot" id="s-bank"><input type="file" id="f-bank" accept=".xlsx,.xls,.csv"><div class="t">Extracto BBVA</div><div class="st msg">Arrastrá o elegí el Excel del banco</div></div>
       <div class="slot" id="s-pay"><input type="file" id="f-pay" accept=".xlsx,.xls,.csv"><div class="t">Pagos Odoo</div><div class="st msg">Export de Pagos (account.payment)</div></div>
+      <div class="slot small" id="s-op"><input type="file" id="f-op" accept=".xls,.xlsx,.csv,.html" multiple><div class="t">Consulta de pagos BBVA <span class="st">· opcional</span></div><div class="st msg">Net Cash: OP, proveedor e importe · podés subir varios</div></div>
+      <div class="slot small" id="s-vep"><input type="file" id="f-vep" accept=".pdf,application/pdf" multiple><div class="t">Comprobantes ARCA (VEP) <span class="st">· opcional</span></div><div class="st msg">PDF de cada pago · podés subir varios</div></div>
       <div class="slot small" id="s-inv"><input type="file" id="f-inv" accept=".xlsx,.xls,.csv"><div class="t">Facturas <span class="st">· opcional</span></div><div class="st msg">Para completar la descripción</div></div>
       <button class="primary" id="run" disabled>Identificar</button>
     </div>
@@ -232,6 +233,71 @@ const Engine = (() => {
       };
     }).filter(f => f.numero && f.fecha && f.total && !EXCL_PAGO.includes(f.estadoPago) && !['Cancelado', 'Borrador'].includes(f.estado) && !/^\(\d+\)\s*NOTAS? DE CR/i.test(f.tipo));
   }
+  function parseOP(rows2d) {
+    const t = table(rows2d, [['documento'], ['nombre del proveedor', 'proveedor']]);
+    if (!t) throw new Error('La consulta de pagos tiene que traer Número de OP, Documento, Nombre del proveedor, Importe y Fecha de pago.');
+    const cD = t.col('documento'), cN = t.col('nombre del proveedor', 'proveedor'), cI = t.col('importe de op', 'importe'), cF = t.col('fecha de pago', 'fecha');
+    let cO = t.col('numero de op', 'nro de op', 'op'); if (cO < 0) cO = 0;
+    return t.rows.map(r => ({ op: String(r[cO] ?? '').replace(/\D/g, '').replace(/^0+/, ''), cuit: String(r[cD] ?? '').replace(/\D/g, '').slice(-11), nombre: clean(r[cN]), importe: Math.abs(toNum(r[cI]) || 0), fecha: toDate(r[cF]) }))
+      .filter(o => o.op && o.importe);
+  }
+  /* ---------- comprobantes de pago VEP (PDF de ARCA / BBVA Net Cash) ---------- */
+  async function pdfText(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = ''; for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    const chunks = [];
+    const re = /(?<!end)stream\r?\n/g; let m;
+    while ((m = re.exec(bin))) {
+      const start = m.index + m[0].length, end = bin.indexOf('endstream', start); if (end < 0) break;
+      const dict = bin.slice(Math.max(0, m.index - 300), m.index);
+      const dd = dict.slice(dict.lastIndexOf('<<')), lm = dd.match(/\/Length\s+(\d+)(?!\s+\d+\s+R)/);
+      let data = bytes.subarray(start, lm ? Math.min(end, start + +lm[1]) : end);
+      if (/FlateDecode/.test(dd)) {
+        const ds = new DecompressionStream('deflate'), w = ds.writable.getWriter(); w.write(data).catch(() => {}); w.close().catch(() => {});
+        const rd = ds.readable.getReader(), parts = []; let n = 0;
+        try { for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; } } catch (e) { /* datos de más al final: me quedo con lo leído */ }
+        if (!n) { re.lastIndex = end; continue; }
+        data = new Uint8Array(n); let o = 0; for (const q of parts) { data.set(q, o); o += q.length; }
+      }
+      let t = ''; for (let i = 0; i < data.length; i += 32768) t += String.fromCharCode.apply(null, data.subarray(i, i + 32768));
+      if (/T[jJ]/.test(t)) chunks.push(t);
+      re.lastIndex = end;
+    }
+    const out = [];
+    const unesc = x => x.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (_, c) => /^[0-7]/.test(c) ? String.fromCharCode(parseInt(c, 8)) : ({ n: '\n', r: '\r', t: '\t', b: '', f: '' }[c] ?? c));
+    for (const t of chunks) {
+      const sre = /\((?:\\.|[^\\)])*\)\s*Tj|\[((?:\((?:\\.|[^\\)])*\)|[^\]])*)\]\s*TJ/g; let x;
+      while ((x = sre.exec(t))) {
+        const parts = (x[0].match(/\((?:\\.|[^\\)])*\)/g) || []).map(q => unesc(q.slice(1, -1)));
+        const line = parts.join('').trim(); if (line) out.push(line);
+      }
+    }
+    return out;
+  }
+  function parseVEP(lines) {
+    const L = lines.map(clean);
+    const after = (...labs) => { for (const lab of labs) { const i = L.findIndex(l => low(l).replace(/:$/, '') === low(lab).replace(/:$/, '')); if (i >= 0 && i + 1 < L.length) return L[i + 1]; } return ''; };
+    const vep = after('Número de VEP:', 'Numero de VEP:').replace(/\D/g, '');
+    const fe = L.find(l => /^\d{2}[-\/]\d{2}[-\/]\d{4}$/.test(l));
+    const imp = toNum(after('Importe:'));
+    if (!vep || !fe || !imp) throw new Error('no parece un comprobante de pago VEP');
+    const [d, mo, y] = fe.split(/[-\/]/).map(Number);
+    const per = after('Período fiscal:', 'Periodo fiscal:').replace(/\D/g, '');
+    return { vep, fecha: new Date(y, mo - 1, d), importe: Math.abs(imp), impuesto: up(after('Impuesto:')), concepto: up(after('Concepto:')), periodo: /^\d{6}$/.test(per) ? per : '', organismo: up(after('Organismo recaudador:')) };
+  }
+  function vepDesc(v, fecha) {
+    let mm, yy, yyyy;
+    if (v.periodo) { yyyy = +v.periodo.slice(0, 4); mm = v.periodo.slice(4); yy = String(yyyy).slice(2); }
+    else { const x = new Date(fecha.getFullYear(), fecha.getMonth() - 1, 1); mm = pad(x.getMonth() + 1); yyyy = x.getFullYear(); yy = String(yyyy).slice(2); }
+    const I = v.impuesto + ' ' + v.organismo;
+    if (/CM |CONVENIO MULTILATERAL|SIFERE|INGRESOS BRUTOS|IIBB/.test(I)) return { desc: `IIBB ${yyyy}_${mm}`, ref: `CM-SOP${mm}/${yy}`, ok: true };
+    if (/SICORE|RETENCION/.test(I)) return { desc: `SICORE${mm}/${yy}`, ref: 'PAGOS AFIP', ok: true };
+    if (/SEGURIDAD SOCIAL|SICOSS|EMPLEADOR|APORTES|CONTRIBUCION/.test(I)) return { desc: `SIJPDJ${mm}/${yy} SICOSS ${yyyy}_${mm}`, ref: 'PAGOS AFIP', ok: true };
+    if (/GANANCIAS SOCIEDADES/.test(I) && (/ANTICIPO|CONSOLIDADO/.test(v.concepto) || !v.periodo)) return { desc: 'Anticipo de ganancias', ref: `ARCA${fecha.getFullYear()}`, ok: true };
+    if (/^IVA\b|VALOR AGREGADO/.test(v.impuesto)) return { desc: `IVA DJ${mm}/${yy}`, ref: `ARCA${mm}/${yy}`, ok: true };
+    return { desc: `${v.impuesto || 'Pago ARCA'}${v.periodo ? ' ' + yyyy + '_' + mm : ''}`, ref: 'PAGOS AFIP', ok: false };
+  }
+
   function parsePay(rows2d) {
     const t = table(rows2d, [['fecha'], ['cliente/proveedor', 'proveedor', 'contacto', 'empresa']]);
     if (!t) throw new Error('El export de pagos tiene que traer Fecha, Cliente/Proveedor e Importe.');
@@ -295,7 +361,8 @@ const Engine = (() => {
     // 1) Agrupación COM+IVA por día
     const COM = /^(IVA TASA GENERAL|PERCEPCION IVA RG ?2408|GESTION DE SUELDOS|COMI(SION)?\.? ?(POR )?TRANSFERENCIA|COMISION PAGO A PROVEEDORES|COMISION MANTENIMIENTO|COM\.? ?MANTENIMIENTO|COMISION POR SERVICIO DE CUENTA|PERC\.? ?CABA ING\.? ?BRUTOS|COM MANT MENS|COMISION POR MOVIMIENTOS)/;
     const comByDay = new Map();
-    for (const b of bank) if (b.importe < 0 && COM.test(up(b.concepto))) {
+    const OPEXT = /\b(\d{7})\.\d{2}\.\d{4}\b/; // número de transferencia al exterior (ej. 3438966.01.8584)
+    for (const b of bank) if (b.importe < 0 && COM.test(up(b.concepto)) && !OPEXT.test(up(b.concepto))) {
       const k = b.fecha.getTime(); if (!comByDay.has(k)) comByDay.set(k, []); comByDay.get(k).push(b);
     }
     for (const [, items] of comByDay) {
@@ -313,6 +380,15 @@ const Engine = (() => {
     const loteOf = n => { const i = comexNums.indexOf(n); return i >= 0 && offset != null ? i + offset : null; };
     const comexDayLote = new Map();
     for (const b of bank) { const m = up(b.concepto).match(/OPERACION COMERCIO EXTERIOR (\d{6,}-\d+)/); if (m) comexDayLote.set(b.fecha.getTime(), loteOf(m[1])); }
+
+    // 2a) Transferencia al exterior (pago de lectores): la transferencia y todos sus gastos/IVA llevan el mismo número de operación
+    for (const b of bank) {
+      if (done.has(b.idx) || b.importe >= 0) continue;
+      const C = up(b.concepto), m = C.match(OPEXT); if (!m) continue;
+      const lote = comexDayLote.get(b.fecha.getTime()), L = lote ? ` - Lote ${lote}` : '';
+      if (/EMIT\.? ?EXTERIO/.test(C)) res(b, { desc: `Pago Geopagos${L}`, contacto: 'Geopagos S.A.', control: lote ? 'OK' : 'VER', motivo: lote ? `Transferencia al exterior ${m[1]} financiada con el préstamo del Lote ${lote}; conciliar con la factura de Geopagos del lote` : 'Transferencia al exterior: confirmar con el comprobante de liquidación del BBVA' });
+      else res(b, { desc: `COMISIÓN GASTOS E IMPUESTOS${L}`, contacto: 'BANCO BBVA ARGENTINA S.A.', control: lote ? 'OK' : 'VER', motivo: `Gasto/IVA de la transferencia al exterior ${m[1]}` + (lote ? '' : ': confirmar lote con el comprobante de liquidación') });
+    }
 
     // 2b) Autónomos: dos pagos de servicios iguales el mismo día
     const serv = new Map();
@@ -335,6 +411,7 @@ const Engine = (() => {
         const ra = CFG.cuentas.find(r => acctKey(C) === r.cuenta);
         if (ra) { res(b, { desc: b.importe > 0 ? ra.credito : ra.debito, contacto: ra.contacto || '', control: 'OK', motivo: `Regla fija (cuenta ${ra.cuenta})` }); continue; } }
       if (/SUELDOS|HABERES/.test(C) && b.importe <= -50000000) { const d = b.fecha.getDate() >= 20 ? b.fecha : new Date(b.fecha.getFullYear(), b.fecha.getMonth() - 1, 1); res(b, { desc: `sueldo${d.getFullYear()}${pad(d.getMonth() + 1)} HABERES`, control: 'VER', motivo: 'Confirmar con la liquidación de sueldos' }); continue; }
+      if (/^PLAZO FIJO$/.test(C)) { res(b, { desc: 'PLAZO FIJO', ref: 'PLAZO FIJO', control: 'OK', motivo: 'Regla fija (plazo fijo)' }); continue; }
       if (/^CUENTA VISA NRO/.test(C) && b.importe < 0) { res(b, { desc: 'Pago TC', control: 'OK', motivo: 'Regla fija (pago de la tarjeta)' }); continue; }
       if (PRESTAMO_REF.test(C)) {
         const prev = (K.byRef.get(C) || []).filter(h => /cuota\s*\d+\s*\/\s*\d+/i.test(h.etiqueta)).pop();
@@ -364,6 +441,21 @@ const Engine = (() => {
       }
       if (/^PAGOS? AFIP/.test(C) && b.importe < 0) { afipLines.push(b); continue; }
     }
+
+    // 4a) Comprobantes VEP: mismo importe y fecha cercana → identificación segura
+    const veps = opts.veps || [];
+    if (veps.length) {
+      const usedV = new Set();
+      for (const b of afipLines) {
+        const c = veps.filter((v, i) => !usedV.has(i) && eq(v.importe, -b.importe) && Math.abs(v.fecha - b.fecha) <= 4 * DAY)
+          .sort((x, y) => Math.abs(x.fecha - b.fecha) - Math.abs(y.fecha - b.fecha));
+        if (!c.length) continue;
+        const v = c[0]; usedV.add(veps.indexOf(v));
+        const d = vepDesc(v, b.fecha);
+        res(b, { desc: d.desc, ref: d.ref, control: d.ok ? 'OK' : 'VER', factura: 'VEP ' + v.vep, motivo: `VEP ${v.vep} · ${v.impuesto}${v.periodo ? ' · período ' + v.periodo : ''}` + (d.ok ? '' : ' · impuesto sin regla: completar descripción') });
+      }
+    }
+    for (let i = afipLines.length - 1; i >= 0; i--) if (done.has(afipLines[i].idx)) afipLines.splice(i, 1);
 
     // 4) AFIP: clasificación por día del mes y monto
     if (afipLines.length && K.protos.length) {
@@ -544,13 +636,36 @@ const Engine = (() => {
     }
     for (const b of bank) if (!done.has(b.idx)) res(b, { motivo: 'Concepto nuevo: no aparece en el historial' });
 
+    // 8) Consulta de pagos de BBVA Net Cash: número de OP (MIN…) o importe → proveedor
+    const ops = opts.ops || [];
+    if (ops.length) {
+      const usedOp = new Set();
+      const seguro = o => /^(Pago Odoo|Cobro Odoo|Importe exacto|Suma exacta|Regla fija|Agrupa)/.test(o.motivo || '');
+      const nombreOdoo = op => { const f = inv.find(x => x.cuit && x.cuit === op.cuit); if (f) return f.nombre; const k = keyC(op.nombre); const h = [...K.byContact.values()].flat().find(x => keyC(x.contacto) === k); return h ? h.contacto : op.nombre; };
+      for (const o of out) {
+        if (o.idxs.length !== 1 || o.importe >= 0 || !/^PAGO A PROVEEDORES/.test(up(o.concepto))) continue;
+        const m = up(o.concepto).match(/MIN0*(\d+)/);
+        let op = m ? ops.find(x => x.op === m[1] && eq(x.importe, -o.importe)) : null;
+        if (!op && !m) { const c = ops.filter((x, i) => !usedOp.has(i) && eq(x.importe, -o.importe) && x.fecha && Math.abs(x.fecha - o.fecha) <= 3 * DAY); if (c.length === 1) op = c[0]; }
+        if (!op) continue;
+        usedOp.add(ops.indexOf(op));
+        const nom = nombreOdoo(op);
+        if (seguro(o) && o.contacto) { o.motivo += ` · OP ${op.op} confirma: ${op.nombre}`; continue; }
+        const fx = fija(nom, o.fecha);
+        o.contacto = nom;
+        if (fx) { o.desc = fx; o.control = 'OK'; o.motivo = `OP ${op.op} de la consulta de pagos BBVA · descripción fija del proveedor`; }
+        else if (esHW(nom)) { o.desc = '#___ Hardware'; o.control = 'VER'; o.motivo = `OP ${op.op} de la consulta de pagos BBVA · completar el número de hardware`; }
+        else { const l3 = (K.byContact.get(keyC(nom)) || []).filter(x => x.etiqueta && x.importe < 0).slice(-3); const est = l3.length >= 2 && l3.every(x => low(x.etiqueta) === low(l3[0].etiqueta));
+          o.desc = est ? l3[0].etiqueta : ''; o.control = est ? 'OK' : 'VER'; o.motivo = `OP ${op.op} de la consulta de pagos BBVA (${op.nombre})` + (est ? ' · misma descripción de siempre' : ' · completar descripción'); }
+      }
+    }
     out.forEach(o => { if (o.control === 'SUGERIDO') o.control = 'VER'; });
     out.sort((x, y) => x.fecha - y.fecha || Math.min(...x.idxs) - Math.min(...y.idxs));
     const totBank = r2(bank.reduce((s, b) => s + b.importe, 0)), totOut = r2(out.reduce((s, o) => s + o.importe, 0));
     return { rows: out, totBank, totOut };
   }
 
-  return { setConfig, parseBank, parseHist, parseInv, parsePay, process, toDate, fmt, fmtD, MESES };
+  return { setConfig, pdfText, parseVEP, parseOP, parseBank, parseHist, parseInv, parsePay, process, toDate, fmt, fmtD, MESES };
 })();
 
 
@@ -558,7 +673,7 @@ const Engine = (() => {
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const S = { bank: null, pay: null, inv: null, extra: null, rows: [], filter: 'ALL' };
+  const S = { bank: null, pay: null, inv: null, op: null, extra: null, rows: [], filter: 'ALL' };
   const LS = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }, del(k) { try { localStorage.removeItem(k); } catch (e) {} } };
   const toast = msg => { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 2600); };
   const money = n => (n < 0 ? '-$' : '$') + Engine.fmt(Math.abs(n));
@@ -580,7 +695,7 @@ const Engine = (() => {
   setHist();
 
   function sheets(file) {
-    return file.arrayBuffer().then(buf => { const wb = XLSX.read(buf, { type: 'array', cellDates: true }); return wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null }) })); });
+    return file.arrayBuffer().then(buf => { const wb = XLSX.read(buf, { type: 'array', cellDates: true, raw: true }); return wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null }) })); });
   }
   function firstOk(sh, fn, prefer) {
     const order = [...sh].sort((a, b) => (prefer && prefer.test(b.name) ? 1 : 0) - (prefer && prefer.test(a.name) ? 1 : 0));
@@ -591,20 +706,35 @@ const Engine = (() => {
   const H = {
     bank: { parse: sh => firstOk(sh, Engine.parseBank, /banco|movim|extracto|hoja/i), msg: (d, f) => `${f.name} · ${d.length} movimientos` },
     pay: { parse: sh => firstOk(sh, Engine.parsePay), msg: (d, f) => `${f.name} · ${d.length} pagos` },
+    op: { multi: true, parse: sh => firstOk(sh, Engine.parseOP), key: o => o.op, msg: (d, n) => `${n} archivo${n > 1 ? 's' : ''} · ${d.length} órdenes de pago` },
+    vep: { multi: true, pdf: true, parse: lines => [Engine.parseVEP(lines)], key: v => v.vep, msg: (d, n) => `${n} archivo${n > 1 ? 's' : ''} · ${d.length} VEP` },
     inv: { parse: sh => firstOk(sh, Engine.parseInv), msg: (d, f) => `${f.name} · ${d.length} facturas` },
   };
   for (const key of Object.keys(H)) {
     const slot = $('s-' + key), input = $('f-' + key);
-    const load = async file => {
+    const load = async files => {
       $('err').textContent = '';
-      try { S[key] = H[key].parse(await sheets(file)); slot.classList.add('loaded'); slot.querySelector('.msg').textContent = H[key].msg(S[key], file); }
-      catch (e) { S[key] = null; slot.classList.remove('loaded'); slot.querySelector('.msg').textContent = 'No pude leerlo: ' + e.message; }
+      const h = H[key];
+      if (!h.multi) {
+        const file = files[0];
+        try { S[key] = h.parse(await sheets(file)); slot.classList.add('loaded'); slot.querySelector('.msg').textContent = h.msg(S[key], file); }
+        catch (e) { S[key] = null; slot.classList.remove('loaded'); slot.querySelector('.msg').textContent = 'No pude leerlo: ' + e.message; }
+        return refresh();
+      }
+      const acc = new Map(), bad = [];
+      for (const file of files) {
+        try { const d = h.parse(h.pdf ? await Engine.pdfText(await file.arrayBuffer()) : await sheets(file)); d.forEach(x => acc.set(h.key(x), x)); }
+        catch (e) { bad.push(file.name); }
+      }
+      S[key] = acc.size ? [...acc.values()] : null;
+      slot.classList.toggle('loaded', acc.size > 0);
+      slot.querySelector('.msg').textContent = (acc.size ? h.msg(S[key], files.length - bad.length) : 'No pude leer ninguno') + (bad.length ? ` · no pude leer: ${bad.join(', ')}` : '');
       refresh();
     };
-    input.addEventListener('change', () => input.files[0] && load(input.files[0]));
+    input.addEventListener('change', () => input.files.length && load([...input.files]));
     slot.addEventListener('dragover', e => { e.preventDefault(); slot.classList.add('drag'); });
     slot.addEventListener('dragleave', () => slot.classList.remove('drag'));
-    slot.addEventListener('drop', e => { e.preventDefault(); slot.classList.remove('drag'); e.dataTransfer.files[0] && load(e.dataTransfer.files[0]); });
+    slot.addEventListener('drop', e => { e.preventDefault(); slot.classList.remove('drag'); e.dataTransfer.files.length && load([...e.dataTransfer.files]); });
   }
   $('f-hist').addEventListener('change', async e => {
     const f = e.target.files[0]; if (!f) return;
@@ -618,7 +748,7 @@ const Engine = (() => {
     try {
       const cut = S.bank.reduce((m, b) => b.fecha < m ? b.fecha : m, S.bank[0].fecha);
       const all = hist(); const hh = all.filter(h => h.fecha < cut);
-      const r = Engine.process(S.bank, hh.length ? hh : all, S.inv || [], S.pay || [], {});
+      const r = Engine.process(S.bank, hh.length ? hh : all, S.inv || [], S.pay || [], { ops: S.op || [], veps: S.vep || [] });
       S.rows = r.rows; S.tot = r; S.filter = 'ALL';
       $('result').hidden = false; $('intro').hidden = true; render();
     } catch (e) { $('err').textContent = 'Error al procesar: ' + e.message; console.error(e); }
